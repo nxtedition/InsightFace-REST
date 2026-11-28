@@ -44,9 +44,13 @@ def prepare_models(root_dir: str = '/models'):
                 batch_size = settings.models.rec_batch_size
         logger.info(f"Preparing '{model}' model...")
 
-        prepare_backend(model_name=model, backend_name=settings.models.inference_backend, im_size=max_size,
-                        force_fp16=settings.models.force_fp16,
-                        max_batch_size=batch_size, config=model_configs)
+        try:
+            prepare_backend(model_name=model, backend_name=settings.models.inference_backend, im_size=max_size,
+                            force_fp16=settings.models.force_fp16,
+                            max_batch_size=batch_size, config=model_configs)
+        except Exception as e:
+            logger.warning(f"Failed to prepare '{model}' model: {e!r}")
+            continue
 
         logger.info(f"'{model}' model ready!")
 
