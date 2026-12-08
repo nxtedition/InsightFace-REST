@@ -1,9 +1,10 @@
 import importlib
 import io
+import math
 import os
 import sys
 import time
-from typing import Dict, List, Union, Annotated
+from typing import Dict, List, Optional, Union, Annotated
 
 import aiohttp
 import av
@@ -22,27 +23,59 @@ face_model = importlib.import_module(f_model, package=None)
 FaceAnalysis = face_model.FaceAnalysis
 
 
-def _rotation_filters(rotation: int) -> List[tuple]:
+def _display_matrix(frame) -> Optional[np.ndarray]:
+    """Return the frame's 3x3 display matrix as 9 int32 values, or None."""
+    side_data = frame.side_data.get('DISPLAYMATRIX')
+    if side_data is None:
+        return None
+    return np.frombuffer(side_data, dtype=np.int32, count=9)
+
+
+def _display_rotation(displaymatrix: Optional[np.ndarray]) -> float:
+    """Port of ffmpeg's `get_rotation()` (fftools/cmdutils.c)."""
+    theta = 0.0
+    if displaymatrix is not None:
+        # av_display_rotation_get(): matrix values are 16.16 fixed point
+        a, b, d, e = (float(displaymatrix[i]) / (1 << 16) for i in (0, 1, 3, 4))
+        scale0, scale1 = math.hypot(a, d), math.hypot(b, e)
+        if scale0 != 0.0 and scale1 != 0.0:
+            theta = float(round(math.degrees(math.atan2(b / scale1, a / scale0))))
+    theta -= 360 * math.floor(theta / 360 + 0.9 / 360)
+    if abs(theta - 90 * round(theta / 90)) > 2:
+        logger.warning(f"Odd video rotation angle: {theta}")
+    return theta
+
+
+def _rotation_filters(displaymatrix: Optional[np.ndarray]) -> List[tuple]:
     """
-    Map a display-matrix rotation (degrees counter-clockwise, as reported by
-    `av.VideoFrame.rotation`) to the filters ffmpeg's `-autorotate` would insert.
+    The filters ffmpeg/ffplay's autorotate inserts for a display matrix
+    (fftools/ffmpeg_filter.c), including the flip variants.
     """
-    theta = (-int(round(rotation))) % 360
+    theta = _display_rotation(displaymatrix)
     if abs(theta - 90) < 1:
-        return [('transpose', 'clock')]
+        return [('transpose', 'cclock_flip' if displaymatrix[3] > 0 else 'clock')]
     if abs(theta - 180) < 1:
-        return [('hflip', None), ('vflip', None)]
+        filters = []
+        if displaymatrix[0] < 0:
+            filters.append(('hflip', None))
+        if displaymatrix[4] < 0:
+            filters.append(('vflip', None))
+        return filters
     if abs(theta - 270) < 1:
-        return [('transpose', 'cclock')]
+        return [('transpose', 'clock_flip' if displaymatrix[3] < 0 else 'cclock')]
+    if abs(theta) > 1:
+        return [('rotate', f'{theta:f}*PI/180')]
+    if displaymatrix is not None and displaymatrix[4] < 0:
+        return [('vflip', None)]
     return []
 
 
-def _build_video_filter_graph(stream, rotation: int):
+def _build_video_filter_graph(stream, displaymatrix: Optional[np.ndarray]):
     """Build deinterlace (+ autorotate) filter graph. Returns (graph, buffer, sink)."""
     graph = av.filter.Graph()
     buffer = graph.add_buffer(template=stream)
     chain = [buffer, graph.add('bwdif', args='deint=interlaced:mode=send_field')]
-    for name, args in _rotation_filters(rotation):
+    for name, args in _rotation_filters(displaymatrix):
         chain.append(graph.add(name, args) if args else graph.add(name))
     chain.append(graph.add('buffersink'))
     for src, dst in zip(chain, chain[1:]):
@@ -238,8 +271,8 @@ class Processing:
 
             for frame in container.decode(video=0):
                 if graph is None:
-                    # Built lazily: rotation comes from the decoded frame's display matrix
-                    graph, buffer, sink = _build_video_filter_graph(video_stream, frame.rotation)
+                    # Built lazily: the display matrix comes from the decoded frame's side data
+                    graph, buffer, sink = _build_video_filter_graph(video_stream, _display_matrix(frame))
                 buffer.push(frame)
                 while True:
                     try:
