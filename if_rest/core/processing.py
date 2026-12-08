@@ -22,6 +22,35 @@ face_model = importlib.import_module(f_model, package=None)
 FaceAnalysis = face_model.FaceAnalysis
 
 
+def _rotation_filters(rotation: int) -> List[tuple]:
+    """
+    Map a display-matrix rotation (degrees counter-clockwise, as reported by
+    `av.VideoFrame.rotation`) to the filters ffmpeg's `-autorotate` would insert.
+    """
+    theta = (-int(round(rotation))) % 360
+    if abs(theta - 90) < 1:
+        return [('transpose', 'clock')]
+    if abs(theta - 180) < 1:
+        return [('hflip', None), ('vflip', None)]
+    if abs(theta - 270) < 1:
+        return [('transpose', 'cclock')]
+    return []
+
+
+def _build_video_filter_graph(stream, rotation: int):
+    """Build deinterlace (+ autorotate) filter graph. Returns (graph, buffer, sink)."""
+    graph = av.filter.Graph()
+    buffer = graph.add_buffer(template=stream)
+    chain = [buffer, graph.add('bwdif', args='deint=interlaced:mode=send_field')]
+    for name, args in _rotation_filters(rotation):
+        chain.append(graph.add(name, args) if args else graph.add(name))
+    chain.append(graph.add('buffersink'))
+    for src, dst in zip(chain, chain[1:]):
+        src.link_to(dst)
+    graph.configure()
+    return graph, buffer, chain[-1]
+
+
 class Processing:
 
     def __init__(self,
@@ -205,15 +234,12 @@ class Processing:
 
         with av.open(video_url) as container:
             video_stream = container.streams.video[0]
-            graph = av.filter.Graph()
-            buffer = graph.add_buffer(template=video_stream)
-            bwdif = graph.add('bwdif', args='deint=interlaced:mode=send_field')
-            sink = graph.add('buffersink')
-            buffer.link_to(bwdif)
-            bwdif.link_to(sink)
-            graph.configure()
+            graph = None
 
             for frame in container.decode(video=0):
+                if graph is None:
+                    # Built lazily: rotation comes from the decoded frame's display matrix
+                    graph, buffer, sink = _build_video_filter_graph(video_stream, frame.rotation)
                 buffer.push(frame)
                 while True:
                     try:
@@ -237,8 +263,9 @@ class Processing:
                         frames.clear()
                         timestamps.clear()
 
-            graph.push(None)
-            while True:
+            if graph is not None:
+                graph.push(None)
+            while graph is not None:
                 try:
                     filtered_frame = sink.pull()
                 except av.error.BlockingIOError:
